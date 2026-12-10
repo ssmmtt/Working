@@ -7,6 +7,8 @@ namespace Working
     /// </summary>
     internal sealed class DdcBrightness
     {
+        private const int MaxRestoreRetries = 10;
+
         [StructLayout(LayoutKind.Sequential)]
         private struct Rect { public int left, top, right, bottom; }
 
@@ -40,17 +42,24 @@ namespace Working
 
         // key: 显示器序号+描述（区分多台同名显示器）
         private readonly Dictionary<string, uint> _saved = new();
+        private int _consecutiveRestoreFailures;
 
         public bool IsDimmed { get; private set; }
 
         public bool IsSupported()
         {
             bool found = false;
-            ForEach((_, handle) =>
+            WithPhysicalMonitors(monitors =>
             {
-                uint min = 0, cur = 0, max = 0;
-                if (GetMonitorBrightness(handle, ref min, ref cur, ref max))
-                    found = true;
+                foreach (var (_, handle) in monitors)
+                {
+                    uint min = 0, cur = 0, max = 0;
+                    if (GetMonitorBrightness(handle, ref min, ref cur, ref max))
+                    {
+                        found = true;
+                        break;
+                    }
+                }
             });
             return found;
         }
@@ -59,16 +68,20 @@ namespace Working
         {
             if (IsDimmed) return true;
 
-            ForEach((key, handle) =>
+            _consecutiveRestoreFailures = 0;
+            WithPhysicalMonitors(monitors =>
             {
-                uint min = 0, cur = 0, max = 0;
-                if (!GetMonitorBrightness(handle, ref min, ref cur, ref max) || cur <= min)
-                    return;
-
-                if (SetMonitorBrightness(handle, min))
+                foreach (var (key, handle) in monitors)
                 {
-                    _saved[key] = cur;
-                    AppLog.Print("亮度", $"[{key}] {cur} -> {min}");
+                    uint min = 0, cur = 0, max = 0;
+                    if (!GetMonitorBrightness(handle, ref min, ref cur, ref max) || cur <= min)
+                        continue;
+
+                    if (SetMonitorBrightness(handle, min))
+                    {
+                        _saved[key] = cur;
+                        AppLog.Print("亮度", $"[{key}] {cur} -> {min}");
+                    }
                 }
             });
 
@@ -83,6 +96,7 @@ namespace Working
             _saved.Clear();
             foreach (var kv in saved)
                 _saved[kv.Key] = kv.Value;
+            _consecutiveRestoreFailures = 0;
             IsDimmed = _saved.Count > 0;
         }
 
@@ -90,16 +104,32 @@ namespace Working
         {
             if (!IsDimmed) return;
 
-            // 远程桌面连接/断开后，显示器枚举顺序可能变化。
-            // 除精确 key 匹配外，使用剩余亮度值兜底恢复，避免卡在暗屏。
+            WithPhysicalMonitors(monitors =>
+            {
+                RestoreFromTargets(
+                    monitors,
+                    TryRestoreWithVerify,
+                    IsDimmedDdcCandidate);
+            });
+        }
+
+        internal void RestoreFromTargets<THandle>(
+            IReadOnlyList<(string Key, THandle Handle)> monitors,
+            Func<THandle, uint, bool> tryRestore,
+            Func<THandle, bool> isDimmedDdcCandidate)
+        {
+            if (!IsDimmed) return;
+
             var pending = new Dictionary<string, uint>(_saved);
-            var remaining = new Queue<uint>(_saved.Values);
+            var unmatchedCandidates = new List<(string Key, THandle Handle)>();
             int success = 0;
-            ForEach((key, handle) =>
+
+            // 阶段 1：精确 key 匹配优先恢复并移出 pending
+            foreach (var (key, handle) in monitors)
             {
                 if (pending.TryGetValue(key, out uint saved))
                 {
-                    if (TryRestoreWithVerify(handle, saved))
+                    if (tryRestore(handle, saved))
                     {
                         AppLog.Print("亮度", $"[{key}] 恢复为 {saved}");
                         pending.Remove(key);
@@ -109,35 +139,75 @@ namespace Working
                     {
                         AppLog.Print("亮度", $"[{key}] 恢复失败（目标 {saved}）");
                     }
-                    return;
+                    continue;
                 }
 
-                if (remaining.Count > 0)
+                if (isDimmedDdcCandidate(handle))
+                    unmatchedCandidates.Add((key, handle));
+            }
+
+            // 阶段 2：仅用尚未恢复的 pending 值对未匹配且仍暗的支持 DDC 显示器兜底，并移出 pending
+            if (pending.Count > 0 && unmatchedCandidates.Count > 0)
+            {
+                var fallbackQueue = new Queue<KeyValuePair<string, uint>>(pending);
+                foreach (var (key, handle) in unmatchedCandidates)
                 {
-                    uint fallback = remaining.Dequeue();
-                    if (TryRestoreWithVerify(handle, fallback))
+                    if (fallbackQueue.Count == 0) break;
+                    var entry = fallbackQueue.Dequeue();
+                    if (tryRestore(handle, entry.Value))
                     {
-                        AppLog.Print("亮度", $"[{key}] 使用兜底亮度恢复为 {fallback}");
+                        AppLog.Print("亮度", $"[{key}] 使用兜底亮度恢复为 {entry.Value}（原 [{entry.Key}]）");
+                        pending.Remove(entry.Key);
                         success++;
                     }
                     else
                     {
-                        AppLog.Print("亮度", $"[{key}] 兜底恢复失败（目标 {fallback}）");
+                        AppLog.Print("亮度", $"[{key}] 兜底恢复失败（目标 {entry.Value}）");
                     }
                 }
-            });
+            }
 
-            if (success == 0)
+            if (pending.Count == 0)
             {
-                AppLog.Print("亮度", "外接屏恢复失败，将在后续输入/会话恢复时重试");
-                IsDimmed = true;
+                _saved.Clear();
+                _consecutiveRestoreFailures = 0;
+                IsDimmed = false;
                 return;
             }
 
             _saved.Clear();
             foreach (var kv in pending)
                 _saved[kv.Key] = kv.Value;
-            IsDimmed = _saved.Count > 0;
+
+            if (success > 0)
+            {
+                _consecutiveRestoreFailures = 0;
+                IsDimmed = true;
+                return;
+            }
+
+            _consecutiveRestoreFailures++;
+            if (_consecutiveRestoreFailures >= MaxRestoreRetries)
+            {
+                AppLog.Print("亮度", $"外接屏连续恢复失败 {_consecutiveRestoreFailures} 次（可能已拔出或断电），放弃残留状态");
+                _saved.Clear();
+                _consecutiveRestoreFailures = 0;
+                IsDimmed = false;
+                return;
+            }
+
+            AppLog.Print("亮度", $"外接屏恢复失败（{_consecutiveRestoreFailures}/{MaxRestoreRetries}），将在后续重试");
+            IsDimmed = true;
+        }
+
+        private static bool IsDimmedDdcCandidate(IntPtr handle)
+        {
+            uint min = 0, cur = 0, max = 0;
+            if (!GetMonitorBrightness(handle, ref min, ref cur, ref max))
+                return false;
+
+            // 仅把仍处于暗屏附近（min ~ min+1）的未匹配 DDC 屏纳入兜底，避免覆盖已亮屏显示器
+            return cur <= min + 1;
         }
 
         private static bool TryRestoreWithVerify(IntPtr handle, uint target)
@@ -159,16 +229,20 @@ namespace Working
             return cur >= target - 1;
         }
 
-        private void ForEach(Action<string, IntPtr> action)
+        private static void WithPhysicalMonitors(Action<List<(string Key, IntPtr Handle)>> action)
         {
             var list = new List<(string Key, IntPtr Handle)>();
             int index = 0;
             EnumDisplayMonitors(IntPtr.Zero, IntPtr.Zero, EnumCallback, IntPtr.Zero);
 
-            foreach (var (key, handle) in list)
+            try
             {
-                try { action(key, handle); }
-                finally { DestroyPhysicalMonitor(handle); }
+                action(list);
+            }
+            finally
+            {
+                foreach (var (_, handle) in list)
+                    DestroyPhysicalMonitor(handle);
             }
 
             bool EnumCallback(IntPtr hMon, IntPtr _, ref Rect __, IntPtr ___)

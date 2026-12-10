@@ -7,8 +7,7 @@ namespace Working
     {
         private const string Section = "brightness";
 
-        private static IniConfig Config => new(
-            Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "config.ini"));
+        private static IniConfig Config => new(IniConfig.DefaultPath);
 
         public static void Save(IReadOnlyDictionary<string, uint>? ddc, byte? wmi)
         {
@@ -29,7 +28,7 @@ namespace Working
                 if (ddc != null && ddc.Count > 0)
                 {
                     string encoded = string.Join(";",
-                        ddc.Select(kv => $"{kv.Key}|{kv.Value}"));
+                        ddc.Select(kv => $"{Uri.EscapeDataString(kv.Key)}|{kv.Value}"));
                     ini.WriteKey(Section, "ddc", encoded);
                 }
                 else
@@ -64,7 +63,7 @@ namespace Working
                     {
                         int sep = part.LastIndexOf('|');
                         if (sep <= 0) continue;
-                        string key = part[..sep];
+                        string key = TryUnescape(part[..sep]);
                         if (uint.TryParse(part[(sep + 1)..], out uint value))
                             ddc[key] = value;
                     }
@@ -91,6 +90,12 @@ namespace Working
             {
                 AppLog.Print("亮度", $"清除调暗状态失败：{ex.Message}");
             }
+        }
+
+        private static string TryUnescape(string value)
+        {
+            try { return Uri.UnescapeDataString(value); }
+            catch { return value; }
         }
     }
 }
