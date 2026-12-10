@@ -9,20 +9,11 @@
     <UseWPF>False</UseWPF>
     <IsPublishable>True</IsPublishable>
     <ApplicationIcon>Resources\work_off.ico</ApplicationIcon>
-	<Version>2.8.0</Version>
+    <Version>2.9.0</Version>
   </PropertyGroup>
 
   <ItemGroup>
-    <Content Include="Resources\work_off.ico" />
-  </ItemGroup>
-
-  <ItemGroup>
-    <PackageReference Include="NAudio" Version="2.2.1" />
     <PackageReference Include="System.Management" Version="8.0.0" />
-  </ItemGroup>
-
-  <ItemGroup>
-    <Compile Remove="_audio_diag/**" />
   </ItemGroup>
 
   <ItemGroup>
