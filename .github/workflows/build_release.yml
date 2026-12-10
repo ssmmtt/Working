@@ -14,6 +14,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Set up .NET
         uses: actions/setup-dotnet@v4
@@ -24,26 +26,77 @@ jobs:
         id: meta
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
           $tagName = "${{ github.ref_name }}"
           $version = $tagName -replace '^v', ''
           $isPrerelease = ($version -match '-').ToString().ToLowerInvariant()
 
-          # 仅当打的是带注释的 annotated tag 时提取注释作为顶部说明；轻量 tag 留空交由 GitHub 自动生成变更日志
-          $tagType = (git cat-file -t "refs/tags/$tagName" 2>$null | Out-String).Trim()
-          $tagNotes = ""
-          if ($tagType -eq "tag") {
-            $tagNotes = (git tag -l --format="%(contents)" $tagName | Out-String).Trim()
+          $notes = ""
+          $source = "none"
+
+          # 1. 优先从 CHANGELOG.md 提取对应版本说明
+          if (Test-Path -Path "./CHANGELOG.md") {
+            $changelog = Get-Content -Path "./CHANGELOG.md" -Raw -Encoding UTF8
+            $escapedTag = [regex]::Escape($tagName)
+            $escapedVer = [regex]::Escape($version)
+            $pattern = "(?ms)^##\s+\[?(?:$escapedTag|$escapedVer)\]?[^\r\n]*\r?\n(.*?)(?=^##\s+|\z)"
+            $match = [regex]::Match($changelog, $pattern)
+            if ($match.Success) {
+              $candidate = $match.Groups[1].Value.Trim()
+              if (-not [string]::IsNullOrWhiteSpace($candidate)) {
+                $notes = $candidate
+                $source = "CHANGELOG.md"
+              }
+            }
           }
 
-          $delim = "EOF_" + [Guid]::NewGuid().ToString("N")
+          # 2. 回退：拉取真实 tag 对象提取 annotated tag 注释（避免 checkout 解引用为 commit）
+          if ([string]::IsNullOrWhiteSpace($notes)) {
+            git fetch --force --no-tags origin "refs/tags/${tagName}:refs/tags/${tagName}" 2>$null
+            $tagType = (git cat-file -t "refs/tags/$tagName" 2>$null | Out-String).Trim()
+            if ($tagType -eq "tag") {
+              $candidate = (git tag -l --format="%(contents)" $tagName | Out-String).Trim()
+              if (-not [string]::IsNullOrWhiteSpace($candidate)) {
+                $notes = $candidate
+                $source = "annotated-tag"
+              }
+            }
+          }
+
+          # 查找上一个标签，用于兜底变更列表和 Full Changelog 对比链接
+          $prevTag = ""
+          try {
+            $prevTag = (git describe --tags --abbrev=0 "${tagName}^" 2>$null | Out-String).Trim()
+          } catch {
+            $prevTag = ""
+          }
+
+          # 3. 兜底：基于自上一标签以来的提交记录生成变更列表
+          if ([string]::IsNullOrWhiteSpace($notes)) {
+            $range = if ([string]::IsNullOrWhiteSpace($prevTag)) { "HEAD" } else { "$prevTag..HEAD" }
+            $commits = (git log $range --no-merges --pretty=format:"- %s" | Out-String).Trim()
+            if (-not [string]::IsNullOrWhiteSpace($commits)) {
+              $notes = "### 更新内容`n`n$commits"
+              $source = "git-log"
+            } else {
+              $notes = "Release $tagName"
+              $source = "default"
+            }
+          }
+
+          if (-not [string]::IsNullOrWhiteSpace($prevTag) -and $notes -notmatch 'Full Changelog') {
+            $notes = "$notes`n`n**Full Changelog**: https://github.com/${{ github.repository }}/compare/$prevTag...$tagName"
+          }
+
+          $notesPath = Join-Path $env:RUNNER_TEMP "release_notes.md"
+          [System.IO.File]::WriteAllText($notesPath, $notes, [System.Text.UTF8Encoding]::new($false))
+
           "tag_name=$tagName" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
           "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
           "prerelease=$isPrerelease" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
-          "tag_notes<<$delim" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
-          $tagNotes | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
-          $delim | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "notes_path=$notesPath" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
 
-          Write-Host "Tag: $tagName | Version: $version | Prerelease: $isPrerelease | Type: $tagType"
+          Write-Host "Tag: $tagName | Version: $version | Prerelease: $isPrerelease | NotesSource: $source | PrevTag: $prevTag"
 
       - name: Build
         shell: pwsh
@@ -54,8 +107,8 @@ jobs:
         with:
           tag_name: ${{ steps.meta.outputs.tag_name }}
           name: ${{ steps.meta.outputs.tag_name }}
-          body: ${{ steps.meta.outputs.tag_notes }}
-          generate_release_notes: true
+          body_path: ${{ steps.meta.outputs.notes_path }}
+          generate_release_notes: false
           draft: false
           prerelease: ${{ steps.meta.outputs.prerelease }}
           files: |
