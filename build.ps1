@@ -1,65 +1,78 @@
-param (
+﻿param (
     [Parameter()]
     [ValidateNotNullOrEmpty()]
     [string]
-    $OutputPath = '.\bin\Working'
+    $OutputPath = '.\bin\Working',
+
+    [Parameter()]
+    [string]
+    $Version = ''
 )
 
-Write-Host 'Building'
+$ErrorActionPreference = 'Stop'
 
-# 编译 x86 平台
-$publishArgs = @(
-    '.\Working.csproj',
-    '-c', 'Release',
-    '-p:PublishSelfContained=false',
-    '-p:PublishSingleFile=true',
-    '-r', 'win-x86',
-    '-o', $OutputPath
+Write-Host 'Building Working...'
+
+if (Test-Path -Path $OutputPath) {
+    Remove-Item -Path $OutputPath -Recurse -Force
+}
+New-Item -ItemType Directory -Path $OutputPath -Force | Out-Null
+
+$targets = @(
+    @{ Rid = 'win-x86'; Name = 'Working_x86.exe' },
+    @{ Rid = 'win-x64'; Name = 'Working_x64.exe' }
 )
 
-Write-Host "Publishing x86 with args: $($publishArgs -join ' ')"
-dotnet publish @publishArgs
+foreach ($target in $targets) {
+    $rid = $target.Rid
+    $outName = $target.Name
+    $stageDir = Join-Path $OutputPath "_stage_$rid"
 
-if (-Not $?) {
-    Write-Host "Build failed with exit code: $lastExitCode"
-    exit $lastExitCode
+    $publishArgs = @(
+        '.\Working.csproj',
+        '-c', 'Release',
+        '-p:PublishSelfContained=false',
+        '-p:PublishSingleFile=true',
+        '-p:DebugType=none',
+        '-p:DebugSymbols=false',
+        '-p:IncludeSourceRevisionInInformationalVersion=false',
+        '-r', $rid,
+        '-o', $stageDir
+    )
+
+    if (-not [string]::IsNullOrWhiteSpace($Version)) {
+        $publishArgs += "-p:Version=$Version"
+    }
+
+    Write-Host "Publishing $rid with args: $($publishArgs -join ' ')"
+    dotnet publish @publishArgs
+    if ($LASTEXITCODE -ne 0) {
+        Write-Error "Build failed for $rid with exit code: $LASTEXITCODE"
+        exit $LASTEXITCODE
+    }
+
+    $exePath = Join-Path $stageDir 'Working.exe'
+    if (-not (Test-Path -Path $exePath)) {
+        Write-Error "Expected output not found: $exePath"
+        exit 1
+    }
+
+    $destPath = Join-Path $OutputPath $outName
+    Move-Item -Path $exePath -Destination $destPath -Force
+    Remove-Item -Path $stageDir -Recurse -Force
+
+    $sizeMB = [math]::Round((Get-Item $destPath).Length / 1MB, 2)
+    Write-Host "$rid build completed: $outName ($sizeMB MB)"
 }
 
-# 重命名输出文件并移除不必要的文件
-if (Test-Path -Path "$OutputPath\Working.exe") {
-    mv -Path "$OutputPath\Working.exe" -Destination "$OutputPath\Working_x86.exe" -Force
-    Get-ChildItem -Path "$OutputPath" -Exclude "Working_x86.exe" | Remove-Item -Force
-    $x86Size = (Get-Item "$OutputPath\Working_x86.exe").Length / 1MB
-    Write-Host "x86 build completed. File size: $([math]::Round($x86Size, 2)) MB"
+$checksumLines = foreach ($target in $targets) {
+    $filePath = Join-Path $OutputPath $target.Name
+    $hash = (Get-FileHash -Path $filePath -Algorithm SHA256).Hash.ToLowerInvariant()
+    "$hash  $($target.Name)"
 }
-
-# 编译 x64 平台
-$publishArgs = @(
-    '.\Working.csproj',
-    '-c', 'Release',
-    '-p:PublishSelfContained=false',
-    '-p:PublishSingleFile=true',
-    '-r', 'win-x64',
-    '-o', $OutputPath
-)
-
-Write-Host "Publishing x64 with args: $($publishArgs -join ' ')"
-dotnet publish @publishArgs
-
-if (-Not $?) {
-    Write-Host "Build failed with exit code: $lastExitCode"
-    exit $lastExitCode
-}
-
-# 重命名输出文件并移除不必要的文件
-if (Test-Path -Path "$OutputPath\Working.exe") {
-    mv -Path "$OutputPath\Working.exe" -Destination "$OutputPath\Working_x64.exe" -Force
-    Get-ChildItem -Path "$OutputPath" -Exclude "Working_x64.exe", "Working_x86.exe" | Remove-Item -Force
-    $x64Size = (Get-Item "$OutputPath\Working_x64.exe").Length / 1MB
-    Write-Host "x64 build completed. File size: $([math]::Round($x64Size, 2)) MB"
-}
+$checksumPath = Join-Path $OutputPath 'SHA256SUMS.txt'
+[System.IO.File]::WriteAllLines($checksumPath, $checksumLines, [System.Text.UTF8Encoding]::new($false))
 
 Write-Host 'Build done'
-
-ls $OutputPath
+Get-ChildItem -Path $OutputPath
 exit 0
