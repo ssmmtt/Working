@@ -3,6 +3,29 @@ using Microsoft.Win32;
 
 namespace Working
 {
+    internal enum WorkingRuntimePhase
+    {
+        Disabled,
+        OutsideWorkHours,
+        ActiveMonitoring,
+        MediaPlaying,
+        Dimmed,
+        TestingDim,
+    }
+
+    internal sealed record DimFailureAlert(
+        string Summary,
+        string DetailedMessage,
+        IReadOnlyList<DisplayDimOutcome> FailedDisplays);
+
+    internal sealed record IdleStatusSnapshot(
+        bool Enabled,
+        WorkingRuntimePhase Phase,
+        TimeSpan IdleThreshold,
+        bool UsingDefaultThreshold,
+        DisplaySupportSummary DisplaySupport,
+        DimFailureAlert? ActiveFailureAlert);
+
     /// <summary>
     /// 空闲检测、DDC/WMI 调暗/恢复亮度、F24 防离开与系统会话/电源生命周期管理。
     /// </summary>
@@ -73,6 +96,7 @@ namespace Working
 
         private readonly MonitorBrightness _brightness = new();
         private readonly System.Windows.Forms.Timer _timer = new();
+        private readonly Action<Action>? _uiDispatcher;
 
         private DateTime _lastActivity;
         private DateTime _nextDimRetryUtc = DateTime.MinValue;
@@ -82,29 +106,78 @@ namespace Working
         private uint _syntheticEndTick;
         private bool _hasSynthetic;
         private bool _canDim;
+        private bool _dimVerificationFailed;
+        private bool _alertNotifiedInCycle;
+        private DisplaySupportSummary _displaySupport = new(false, 0, false);
+        private DimFailureAlert? _activeFailureAlert;
         private Func<bool>? _inWorkHours;
         private bool _wasInWorkHours;
         private bool _wasMediaPlaying;
         private DateTime _lastDimmedLog;
         private DateTime _lastMediaLog;
         private bool _disposed;
+        private CancellationTokenSource? _testCts;
+        private WorkingRuntimePhase _lastPublishedPhase = WorkingRuntimePhase.Disabled;
+        private TimeSpan _lastPublishedThreshold = DefaultThreshold;
 
         private volatile bool _enabled;
         private volatile bool _pendingLocalRestore;
         private volatile bool _suppressRestore;
         private volatile bool _remoteSessionActive;
         private volatile bool _pendingResumeReset;
+        private volatile bool _dimOpInFlight;
+        private volatile bool _testInProgress;
 
         [DllImport("user32.dll")] private static extern bool GetLastInputInfo(ref LastInputInfo i);
         [DllImport("user32.dll", SetLastError = true)] private static extern uint SendInput(uint nInputs, Input[] pInputs, int cbSize);
         [DllImport("user32.dll")] private static extern uint MapVirtualKey(uint code, uint mapType);
         [DllImport("kernel32.dll")] private static extern uint SetThreadExecutionState(uint flags);
 
-        public IdleManager()
+        public event Action<IdleStatusSnapshot>? StatusChanged;
+        public event Action<DimFailureAlert>? DimFailureAlertRaised;
+
+        public bool IsTestInProgress => _testInProgress;
+
+        public IdleManager(Action<Action>? uiDispatcher = null)
         {
+            _uiDispatcher = uiDispatcher;
             _timer.Tick += (_, _) => OnTick();
             SystemEvents.SessionSwitch += OnSessionSwitch;
             SystemEvents.PowerModeChanged += OnPowerModeChanged;
+        }
+
+        public IdleStatusSnapshot GetStatusSnapshot()
+        {
+            var sys = SystemIdleTimeout.GetIdleThreshold();
+            TimeSpan threshold = sys ?? DefaultThreshold;
+            bool usingDefault = sys == null;
+            return new IdleStatusSnapshot(
+                _enabled,
+                ComputeCurrentPhase(),
+                threshold,
+                usingDefault,
+                _displaySupport,
+                _activeFailureAlert);
+        }
+
+        /// <summary>后台探测当前受支持显示器能力并刷新主界面状态（不修改屏幕亮度）。</summary>
+        public void RefreshDisplaySupportAsync()
+        {
+            if (_disposed) return;
+
+            Task.Run(() =>
+            {
+                var support = _brightness.ProbeSupport();
+                DispatchToUi(() =>
+                {
+                    if (_disposed) return;
+                    _displaySupport = support;
+                    _canDim = support.AnySupported;
+                    if (_enabled)
+                        UpdatePowerState(_inWorkHours?.Invoke() == true);
+                    NotifyStatusChanged(force: true);
+                });
+            });
         }
 
         public void Enable(Func<bool> inWorkHours)
@@ -119,6 +192,9 @@ namespace Working
             _pendingLocalRestore = false;
             _pendingResumeReset = false;
             _nextDimRetryUtc = DateTime.MinValue;
+            _dimVerificationFailed = false;
+            _activeFailureAlert = null;
+            _alertNotifiedInCycle = false;
 
             bool isRemote = SystemInformation.TerminalServerSession;
             _remoteSessionActive = isRemote;
@@ -128,7 +204,8 @@ namespace Working
             RefreshInputTickBaseline();
             _lastActivity = DateTime.UtcNow;
 
-            _canDim = _brightness.IsSupported();
+            _displaySupport = _brightness.ProbeSupport();
+            _canDim = _displaySupport.AnySupported;
 
             // 上次调暗后异常关机时，显示器硬件亮度可能仍为最低；非远程会话启动后立即尝试恢复
             if (!isRemote && _brightness.RestoreFromPreviousSession() && _brightness.IsDimmed)
@@ -143,15 +220,18 @@ namespace Working
             SetPollInterval();
             _timer.Start();
             AppLog.Print("空闲", $"已启用，检测间隔 {_timer.Interval} ms{(isRemote ? "（远程会话）" : "")}");
+            NotifyStatusChanged(force: true);
         }
 
         public void Disable()
         {
             _enabled = false;
             _timer.Stop();
+            CancelActiveTest();
             MediaPlaybackGuard.Reset();
             _brightness.Restore();
             SetThreadExecutionState(ES_CONTINUOUS);
+            NotifyStatusChanged(force: true);
         }
 
         /// <summary>进程发生未捕获异常时尽力恢复屏幕亮度与电源状态。</summary>
@@ -160,6 +240,7 @@ namespace Working
             try
             {
                 _enabled = false;
+                CancelActiveTest();
                 if (_brightness.IsDimmed)
                     _brightness.Restore();
                 SetThreadExecutionState(ES_CONTINUOUS);
@@ -177,9 +258,70 @@ namespace Working
             _timer.Dispose();
         }
 
+        /// <summary>
+        /// 执行手动一键测试调暗：与空闲状态机防重入隔离，后台调暗至最低保持 1.5 秒并自动恢复。
+        /// 若正在执行调暗或测试，返回 null。
+        /// </summary>
+        public async Task<DimTestReport?> RunDimTestAsync()
+        {
+            if (_disposed || _testInProgress || _dimOpInFlight)
+                return null;
+
+            _testInProgress = true;
+            var cts = new CancellationTokenSource();
+            _testCts = cts;
+            NotifyStatusChanged(force: true);
+
+            DimTestReport? report = null;
+            DisplaySupportSummary? refreshedSupport = null;
+
+            try
+            {
+                (report, refreshedSupport) = await Task.Run(async () =>
+                {
+                    var r = await _brightness.RunDimTestAsync(cts.Token).ConfigureAwait(false);
+                    var s = _brightness.ProbeSupport();
+                    return (r, s);
+                });
+            }
+            finally
+            {
+                _testInProgress = false;
+                if (ReferenceEquals(_testCts, cts))
+                    _testCts = null;
+                cts.Dispose();
+
+                if (!_disposed)
+                {
+                    if (refreshedSupport != null)
+                    {
+                        _displaySupport = refreshedSupport;
+                        _canDim = refreshedSupport.AnySupported;
+                    }
+
+                    RefreshInputTickBaseline();
+                    _lastActivity = DateTime.UtcNow;
+                    _nextDimRetryUtc = DateTime.MinValue;
+
+                    if (report != null)
+                        ApplyTestOutcome(report);
+
+                    if (_enabled)
+                    {
+                        UpdatePowerState(_inWorkHours?.Invoke() == true);
+                        SetPollInterval();
+                    }
+
+                    NotifyStatusChanged(force: true);
+                }
+            }
+
+            return report;
+        }
+
         public void KeepAlive()
         {
-            if (!_enabled || _disposed) return;
+            if (!_enabled || _disposed || _testInProgress) return;
 
             ApplyPowerState();
 
@@ -210,9 +352,17 @@ namespace Working
             }
         }
 
+        public void NotifyScheduleChanged()
+        {
+            if (_disposed) return;
+            if (_enabled)
+                UpdatePowerState(_inWorkHours?.Invoke() == true);
+            NotifyStatusChanged(force: true);
+        }
+
         private void OnTick()
         {
-            if (!_enabled || _disposed) return;
+            if (!_enabled || _disposed || _testInProgress) return;
 
             if (_pendingResumeReset)
             {
@@ -264,6 +414,7 @@ namespace Working
                 UpdatePowerState(false);
                 _wasInWorkHours = false;
                 SetPollInterval();
+                NotifyStatusChanged();
                 return;
             }
 
@@ -284,6 +435,7 @@ namespace Working
             if (!_brightness.IsDimmed && HandleMediaPlayback())
             {
                 SetPollInterval();
+                NotifyStatusChanged();
                 return;
             }
 
@@ -295,6 +447,7 @@ namespace Working
                     _lastDimmedLog = DateTime.UtcNow;
                 }
                 SetPollInterval();
+                NotifyStatusChanged();
                 return;
             }
 
@@ -304,40 +457,197 @@ namespace Working
 
             if (idle >= threshold)
             {
-                TryDimWithCooldown();
+                TryDimWithCooldownAsync();
             }
 
             SetPollInterval();
+            NotifyStatusChanged();
         }
 
-        private void TryDimWithCooldown()
+        private void TryDimWithCooldownAsync()
         {
+            if (_dimOpInFlight || _testInProgress)
+                return;
+
             var now = DateTime.UtcNow;
             if (now < _nextDimRetryUtc)
                 return;
 
-            if (!_canDim)
+            _dimOpInFlight = true;
+            bool needProbe = !_canDim;
+            bool hadTickBefore = TryQueryInputTick(out uint tickBeforeDim);
+
+            Task.Run(() =>
             {
-                _canDim = _brightness.IsSupported();
-                if (!_canDim)
+                DisplaySupportSummary? probedSupport = null;
+                DimAttemptResult? attempt = null;
+
+                try
                 {
-                    _nextDimRetryUtc = now + DimRetryCooldown;
-                    AppLog.Print("空闲", $"当前无支持自动调暗的显示器，{DimRetryCooldown.TotalSeconds:F0}s 后再检");
-                    return;
+                    if (needProbe)
+                    {
+                        probedSupport = _brightness.ProbeSupport();
+                        if (!probedSupport.AnySupported)
+                            return;
+                    }
+
+                    attempt = _brightness.DimToMinimumDetailed();
                 }
-                ApplyPowerState();
+                catch (Exception ex)
+                {
+                    AppLog.Print("亮度", $"异步调暗异常：{ex.Message}");
+                }
+                finally
+                {
+                    DispatchToUi(() => CompleteAutoDimOnUi(probedSupport, attempt, hadTickBefore, tickBeforeDim));
+                }
+            });
+        }
+
+        private void CompleteAutoDimOnUi(
+            DisplaySupportSummary? probedSupport,
+            DimAttemptResult? attempt,
+            bool hadTickBefore,
+            uint tickBeforeDim)
+        {
+            _dimOpInFlight = false;
+
+            if (probedSupport != null)
+            {
+                _displaySupport = probedSupport;
+                _canDim = probedSupport.AnySupported;
             }
 
-            if (_brightness.DimToMinimum())
+            if (_disposed || !_enabled || _testInProgress)
             {
-                _nextDimRetryUtc = DateTime.MinValue;
-                ApplyPowerState();
+                // 若在调暗执行途中用户关闭了程序或启动了测试，立即还原避免遗留暗屏
+                if (attempt?.AnyDimmed == true && !_testInProgress)
+                    _brightness.Restore();
+                return;
             }
-            else
+
+            if (attempt?.AnyDimmed == true
+                && hadTickBefore
+                && TryQueryInputTick(out uint tickAfterDim)
+                && tickAfterDim != tickBeforeDim
+                && !(_hasSynthetic && IsTickInSyntheticWindow(tickAfterDim, _syntheticStartTick, _syntheticEndTick, SyntheticTickGraceMs))
+                && !_suppressRestore)
+            {
+                // 异步调暗耗时期间用户恰好操作了键鼠，立即还原亮度
+                _lastInputTick = tickAfterDim;
+                _hasLastInputTick = true;
+                _lastActivity = DateTime.UtcNow;
+                _nextDimRetryUtc = DateTime.MinValue;
+                _brightness.Restore();
+                AppLog.Print("用户活动", "异步调暗期间检测到用户输入，立即恢复亮度");
+                NotifyStatusChanged(force: true);
+                return;
+            }
+
+            var now = DateTime.UtcNow;
+
+            if (attempt == null)
             {
                 _nextDimRetryUtc = now + DimRetryCooldown;
-                AppLog.Print("空闲", $"已达空闲阈值，但未执行调暗（可能已为最低亮度或硬件暂不可用），{DimRetryCooldown.TotalSeconds:F0}s 后重试");
+                AppLog.Print("空闲", $"当前无支持自动调暗的显示器，{DimRetryCooldown.TotalSeconds:F0}s 后再检");
+                NotifyStatusChanged(force: true);
+                return;
             }
+
+            if (attempt.AnyDimmed)
+            {
+                _nextDimRetryUtc = DateTime.MinValue;
+                _dimVerificationFailed = false;
+
+                if (attempt.HasIgnoredOrFailed)
+                {
+                    var alert = BuildFailureAlert(attempt.FailedOutcomes, partial: true);
+                    _activeFailureAlert = alert;
+                    RaiseAlertOnce(alert);
+                }
+                else
+                {
+                    _activeFailureAlert = null;
+                    _alertNotifiedInCycle = false;
+                }
+
+                ApplyPowerState();
+                SetPollInterval();
+                NotifyStatusChanged(force: true);
+                return;
+            }
+
+            _nextDimRetryUtc = now + DimRetryCooldown;
+
+            if (attempt.AllFailedOrIgnored)
+            {
+                // 全部受支持显示器均未生效：降级释放 ES_DISPLAY_REQUIRED，避免屏幕既调不暗又永远不息屏
+                _dimVerificationFailed = true;
+                var alert = BuildFailureAlert(attempt.FailedOutcomes, partial: false);
+                _activeFailureAlert = alert;
+                AppLog.Print("空闲", $"已达空闲阈值但调暗未生效（已释放显示保持权），{DimRetryCooldown.TotalSeconds:F0}s 后重试");
+                ApplyPowerState();
+                NotifyStatusChanged(force: true);
+                RaiseAlertOnce(alert);
+                return;
+            }
+
+            AppLog.Print("空闲", $"已达空闲阈值，但未执行调暗（可能已为最低亮度或硬件暂不可用），{DimRetryCooldown.TotalSeconds:F0}s 后重试");
+            NotifyStatusChanged();
+        }
+
+        private void ApplyTestOutcome(DimTestReport report)
+        {
+            if (report.AnySucceeded && !report.HasFailure)
+            {
+                _dimVerificationFailed = false;
+                _activeFailureAlert = null;
+                _alertNotifiedInCycle = false;
+                return;
+            }
+
+            if (report.HasFailure)
+            {
+                var failed = report.Items
+                    .Where(i => i.DimStatus is DisplayDimStatus.IgnoredByMonitor or DisplayDimStatus.WriteFailed)
+                    .Select(i => new DisplayDimOutcome(
+                        i.DisplayName,
+                        i.Channel,
+                        i.DimStatus,
+                        i.OriginalBrightness,
+                        i.TargetBrightness,
+                        i.DimmedReadback,
+                        i.Detail))
+                    .ToList();
+
+                _activeFailureAlert = BuildFailureAlert(failed, partial: report.AnySucceeded);
+                _dimVerificationFailed = !report.AnySucceeded;
+            }
+        }
+
+        private void RaiseAlertOnce(DimFailureAlert alert)
+        {
+            if (_alertNotifiedInCycle) return;
+            _alertNotifiedInCycle = true;
+            DimFailureAlertRaised?.Invoke(alert);
+        }
+
+        private static DimFailureAlert BuildFailureAlert(IReadOnlyList<DisplayDimOutcome> failed, bool partial)
+        {
+            bool hasIgnored = failed.Any(f => f.Status == DisplayDimStatus.IgnoredByMonitor);
+            string summary = partial
+                ? "部分屏幕调暗未生效：显示器忽略了亮度修改"
+                : hasIgnored
+                    ? "屏幕调暗未生效：显示器忽略了亮度修改，已暂交系统管理息屏"
+                    : "屏幕调暗失败：无法向显示器写入亮度";
+
+            var lines = failed.Select(f =>
+                f.Status == DisplayDimStatus.IgnoredByMonitor
+                    ? $"• [{f.Channel}] {f.DisplayName}：写入 {f.TargetBrightness} 返回成功，但回读仍为 {f.VerifiedBrightness ?? f.OriginalBrightness}（疑似被显示器模式锁定）"
+                    : $"• [{f.Channel}] {f.DisplayName}：写入失败（{f.Detail ?? "通信异常"}）");
+
+            string detail = $"{summary}\n\n受影响显示器：\n{string.Join("\n", lines)}\n\n{DimTestReport.TroubleshootingGuide}";
+            return new DimFailureAlert(summary, detail, failed);
         }
 
         /// <summary>未调暗时，播放中跳过调暗。已调暗后不再因音频恢复亮度。</summary>
@@ -394,7 +704,50 @@ namespace Working
                 {
                     AppLog.Print("用户活动", "恢复亮度");
                 }
+                NotifyStatusChanged(force: true);
             }
+        }
+
+        private WorkingRuntimePhase ComputeCurrentPhase()
+        {
+            if (_testInProgress) return WorkingRuntimePhase.TestingDim;
+            if (!_enabled) return WorkingRuntimePhase.Disabled;
+            if (_brightness.IsDimmed) return WorkingRuntimePhase.Dimmed;
+            if (_inWorkHours?.Invoke() != true) return WorkingRuntimePhase.OutsideWorkHours;
+            if (_wasMediaPlaying) return WorkingRuntimePhase.MediaPlaying;
+            return WorkingRuntimePhase.ActiveMonitoring;
+        }
+
+        private void NotifyStatusChanged(bool force = false)
+        {
+            var snapshot = GetStatusSnapshot();
+            if (!force
+                && snapshot.Phase == _lastPublishedPhase
+                && snapshot.IdleThreshold == _lastPublishedThreshold)
+            {
+                return;
+            }
+
+            _lastPublishedPhase = snapshot.Phase;
+            _lastPublishedThreshold = snapshot.IdleThreshold;
+            StatusChanged?.Invoke(snapshot);
+        }
+
+        private void DispatchToUi(Action action)
+        {
+            if (_uiDispatcher != null)
+            {
+                _uiDispatcher(action);
+                return;
+            }
+
+            action();
+        }
+
+        private void CancelActiveTest()
+        {
+            try { _testCts?.Cancel(); }
+            catch { }
         }
 
         private void MarkSynthetic(uint startTick, uint endTick)
@@ -469,8 +822,8 @@ namespace Working
         private void ApplyPowerState()
         {
             uint f = ES_CONTINUOUS | ES_SYSTEM_REQUIRED;
-            // DDC/WMI 可用时保持显示输出，由程序调暗亮度而非交给系统处理
-            if (_canDim) f |= ES_DISPLAY_REQUIRED;
+            // DDC/WMI 可用且未发生全部调暗失效时保持显示输出，由程序调暗亮度而非交给系统处理
+            if (_canDim && !_dimVerificationFailed) f |= ES_DISPLAY_REQUIRED;
             SetThreadExecutionState(f);
         }
 
@@ -508,6 +861,7 @@ namespace Working
 
                 case PowerModes.StatusChange:
                     SystemIdleTimeout.InvalidateCache();
+                    DispatchToUi(() => NotifyStatusChanged(force: true));
                     break;
             }
         }
