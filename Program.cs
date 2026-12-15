@@ -12,12 +12,19 @@ namespace Working
         {
             ApplicationConfiguration.Initialize();
 
+            bool isStartupLaunch = args.Any(a =>
+                string.Equals(a, AutoStartManager.StartupArg, StringComparison.OrdinalIgnoreCase));
+
             var config = new IniConfig(IniConfig.DefaultPath);
             AppLog.Initialize(args, config);
 
             using var mutex = new Mutex(true, MutexName, out bool created);
             if (!created)
             {
+                // 随系统自启触发且已有实例在后台运行时静默退出，不弹出打扰窗口
+                if (isStartupLaunch)
+                    return;
+
                 bool notified = false;
                 try
                 {
@@ -37,7 +44,7 @@ namespace Working
                 HandleUnhandledException("AppDomain", e.ExceptionObject as Exception, exitAfter: false);
 
             using var showEvent = new EventWaitHandle(false, EventResetMode.AutoReset, ShowEventName);
-            using var form = new Form1(config);
+            using var form = new Form1(config, isStartupLaunch);
             _crashRestoreHandler = form.RestoreBrightnessOnCrash;
 
             RegisteredWaitHandle waitHandle = ThreadPool.RegisterWaitForSingleObject(
