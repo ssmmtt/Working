@@ -8,6 +8,10 @@ namespace Working
     internal sealed class DdcBrightness
     {
         private const int MaxRestoreRetries = 10;
+        private const int DimVerifyFirstDelayMs = 200;
+        private const int DimVerifySecondDelayMs = 400;
+        private const int RestoreVerifyDelayMs = 200;
+        private const string ChannelName = "外接屏 DDC/CI";
 
         [StructLayout(LayoutKind.Sequential)]
         private struct Rect { public int left, top, right, bottom; }
@@ -46,27 +50,30 @@ namespace Working
 
         public bool IsDimmed { get; private set; }
 
-        public bool IsSupported()
+        public bool IsSupported() => ProbeSupport().Supported;
+
+        public (bool Supported, int Count) ProbeSupport()
         {
-            bool found = false;
+            int count = 0;
             WithPhysicalMonitors(monitors =>
             {
                 foreach (var (_, handle) in monitors)
                 {
                     uint min = 0, cur = 0, max = 0;
                     if (GetMonitorBrightness(handle, ref min, ref cur, ref max))
-                    {
-                        found = true;
-                        break;
-                    }
+                        count++;
                 }
             });
-            return found;
+            return (count > 0, count);
         }
 
-        public bool DimToMinimum()
+        public bool DimToMinimum() => DimToMinimumDetailed().AnyDimmed;
+
+        public DimAttemptResult DimToMinimumDetailed()
         {
-            if (IsDimmed) return true;
+            var outcomes = new List<DisplayDimOutcome>();
+            if (IsDimmed)
+                return new DimAttemptResult(true, outcomes);
 
             _consecutiveRestoreFailures = 0;
             WithPhysicalMonitors(monitors =>
@@ -74,19 +81,97 @@ namespace Working
                 foreach (var (key, handle) in monitors)
                 {
                     uint min = 0, cur = 0, max = 0;
-                    if (!GetMonitorBrightness(handle, ref min, ref cur, ref max) || cur <= min)
+                    if (!GetMonitorBrightness(handle, ref min, ref cur, ref max))
                         continue;
 
-                    if (SetMonitorBrightness(handle, min))
+                    if (cur <= min)
                     {
-                        _saved[key] = cur;
-                        AppLog.Print("亮度", $"[{key}] {cur} -> {min}");
+                        AppLog.Print("亮度", $"[{key}] 已为最低亮度（{cur}）");
+                        outcomes.Add(new DisplayDimOutcome(
+                            key, ChannelName, DisplayDimStatus.AlreadyMinimum, cur, min, cur));
+                        continue;
+                    }
+
+                    if (!SetMonitorBrightness(handle, min))
+                    {
+                        int err = Marshal.GetLastWin32Error();
+                        AppLog.Print("亮度", $"[{key}] 调暗写入失败（{cur} -> {min}，Win32Err=0x{err:X8}）");
+                        outcomes.Add(new DisplayDimOutcome(
+                            key, ChannelName, DisplayDimStatus.WriteFailed, cur, min, null, $"Win32Err=0x{err:X8}"));
+                        continue;
+                    }
+
+                    var (status, verified) = VerifyDimWrite(
+                        min,
+                        cur,
+                        () =>
+                        {
+                            uint rMin = 0, rCur = 0, rMax = 0;
+                            return GetMonitorBrightness(handle, ref rMin, ref rCur, ref rMax)
+                                ? (true, rCur)
+                                : (false, 0u);
+                        },
+                        Thread.Sleep);
+
+                    switch (status)
+                    {
+                        case DisplayDimStatus.Succeeded:
+                            _saved[key] = cur;
+                            AppLog.Print("亮度", $"[{key}] {cur} -> {verified}（目标 {min}，回读确认）");
+                            outcomes.Add(new DisplayDimOutcome(
+                                key, ChannelName, status, cur, min, verified));
+                            break;
+
+                        case DisplayDimStatus.SucceededUnverified:
+                            _saved[key] = cur;
+                            AppLog.Print("亮度", $"[{key}] {cur} -> {min}（无法回读，保守视为成功）");
+                            outcomes.Add(new DisplayDimOutcome(
+                                key, ChannelName, status, cur, min, null, "设备未返回回读值"));
+                            break;
+
+                        default:
+                            AppLog.Print("亮度", $"[{key}] 写入 {min} 返回成功但回读仍为 {verified}（原 {cur}），可能被显示器 OSD 模式锁定");
+                            outcomes.Add(new DisplayDimOutcome(
+                                key, ChannelName, DisplayDimStatus.IgnoredByMonitor, cur, min, verified,
+                                "写入被显示器忽略（可能开启了省电/DCR/低蓝光/HDR 或 OSD 锁）"));
+                            break;
                     }
                 }
             });
 
             IsDimmed = _saved.Count > 0;
-            return IsDimmed;
+            return new DimAttemptResult(IsDimmed, outcomes);
+        }
+
+        internal static (DisplayDimStatus Status, uint? VerifiedBrightness) VerifyDimWrite(
+            uint min,
+            uint original,
+            Func<(bool Ok, uint Current)> readCurrent,
+            Action<int> wait)
+        {
+            wait(DimVerifyFirstDelayMs);
+            var first = readCurrent();
+            if (!first.Ok)
+                return (DisplayDimStatus.SucceededUnverified, null);
+
+            if (IsDimmedReadback(min, original, first.Current))
+                return (DisplayDimStatus.Succeeded, first.Current);
+
+            wait(DimVerifySecondDelayMs);
+            var second = readCurrent();
+            if (!second.Ok)
+                return (DisplayDimStatus.SucceededUnverified, null);
+
+            if (IsDimmedReadback(min, original, second.Current))
+                return (DisplayDimStatus.Succeeded, second.Current);
+
+            return (DisplayDimStatus.IgnoredByMonitor, second.Current);
+        }
+
+        internal static bool IsDimmedReadback(uint min, uint original, uint readback)
+        {
+            uint minTolerance = min < uint.MaxValue ? min + 1 : uint.MaxValue;
+            return readback <= minTolerance || readback < original;
         }
 
         public IReadOnlyDictionary<string, uint> SavedBrightness => _saved;
@@ -108,9 +193,43 @@ namespace Working
             {
                 RestoreFromTargets(
                     monitors,
-                    TryRestoreWithVerify,
+                    (handle, target) => TryRestoreWithVerify(handle, target, out _),
                     IsDimmedDdcCandidate);
             });
+        }
+
+        internal Dictionary<string, (bool Restored, uint? Readback)> RestoreWithDetails()
+        {
+            var results = new Dictionary<string, (bool Restored, uint? Readback)>();
+            if (!IsDimmed) return results;
+
+            var readbacks = new Dictionary<IntPtr, uint?>();
+            var snapshotKeys = new HashSet<string>(_saved.Keys);
+
+            WithPhysicalMonitors(monitors =>
+            {
+                RestoreFromTargets(
+                    monitors,
+                    (handle, target) =>
+                    {
+                        bool ok = TryRestoreWithVerify(handle, target, out uint? rb);
+                        readbacks[handle] = rb;
+                        return ok;
+                    },
+                    IsDimmedDdcCandidate);
+
+                foreach (var (key, handle) in monitors)
+                {
+                    if (!snapshotKeys.Contains(key))
+                        continue;
+
+                    bool cleared = !_saved.ContainsKey(key);
+                    readbacks.TryGetValue(handle, out uint? rb);
+                    results[key] = (cleared, rb);
+                }
+            });
+
+            return results;
         }
 
         internal void RestoreFromTargets<THandle>(
@@ -210,8 +329,9 @@ namespace Working
             return cur <= min + 1;
         }
 
-        private static bool TryRestoreWithVerify(IntPtr handle, uint target)
+        private static bool TryRestoreWithVerify(IntPtr handle, uint target, out uint? readback)
         {
+            readback = null;
             if (!SetMonitorBrightness(handle, target))
                 return false;
 
@@ -222,10 +342,18 @@ namespace Working
                 return true;
             }
 
+            readback = cur;
             if (target <= min)
                 return cur <= min;
 
-            // 允许显示器步进差异（目标附近 ±1）
+            if (cur >= target - 1)
+                return true;
+
+            Thread.Sleep(RestoreVerifyDelayMs);
+            if (!GetMonitorBrightness(handle, ref min, ref cur, ref max))
+                return true;
+
+            readback = cur;
             return cur >= target - 1;
         }
 

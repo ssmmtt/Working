@@ -8,6 +8,8 @@ namespace Working
     internal sealed class WmiBrightness
     {
         private const string WmiPath = @"root\WMI";
+        private const string ChannelName = "内置屏 WMI";
+        private const string DisplayLabel = "笔记本内置屏";
         private const int MaxRestoreRetries = 10;
         private const int VerifyRetryDelayMs = 150;
 
@@ -39,42 +41,86 @@ namespace Working
 
         public bool DimToMinimum()
         {
-            if (IsDimmed) return true;
+            var outcome = DimToMinimumDetailed();
+            return outcome != null && outcome.Status is DisplayDimStatus.Succeeded or DisplayDimStatus.SucceededUnverified;
+        }
+
+        public DisplayDimOutcome? DimToMinimumDetailed()
+        {
+            if (IsDimmed)
+                return new DisplayDimOutcome(
+                    DisplayLabel, ChannelName, DisplayDimStatus.Succeeded, _saved!.Value, 0, null);
+
+            ManagementScope? scope;
+            byte current;
+            byte minLevel;
+            try
+            {
+                scope = TryConnect(logFailure: true);
+                if (scope == null) return null;
+
+                if (!TryQueryBrightnessInfo(scope, out current, out minLevel, logDetail: true))
+                {
+                    AppLog.Print("亮度", "[内置屏] 调暗跳过：无法读取当前亮度");
+                    return null;
+                }
+            }
+            catch (Exception ex)
+            {
+                // 台式机或无 WMI 亮度接口的设备在查询阶段会抛出 ManagementException(NotSupported)，属于无内置屏而非写入失败
+                AppLog.Print("亮度", $"[内置屏] 不支持或查询跳过：{FormatError(ex)}");
+                return null;
+            }
 
             try
             {
-                var scope = TryConnect(logFailure: true);
-                if (scope == null) return false;
-
-                if (!TryQueryBrightnessInfo(scope, out byte current, out byte minLevel, logDetail: true))
-                {
-                    AppLog.Print("亮度", "[内置屏] 调暗跳过：无法读取当前亮度");
-                    return false;
-                }
-
                 AppLog.Print("亮度", $"[内置屏] 准备调暗，当前亮度 {current}，硬件最低档 {minLevel}");
 
                 if (current <= minLevel)
                 {
                     AppLog.Print("亮度", "[内置屏] 已为最低");
-                    return false;
+                    return new DisplayDimOutcome(
+                        DisplayLabel, ChannelName, DisplayDimStatus.AlreadyMinimum, current, minLevel, current);
                 }
 
-                if (SetBrightness(scope, minLevel, "调暗", isDimming: true, minLevel, currentForLog: current))
+                if (SetBrightness(
+                    scope,
+                    minLevel,
+                    "调暗",
+                    isDimming: true,
+                    minLevel,
+                    currentForLog: current,
+                    out bool invoked,
+                    out byte? after))
                 {
                     _saved = current;
                     _consecutiveRestoreFailures = 0;
-                    AppLog.Print("亮度", $"[内置屏] {current} -> {minLevel}");
-                    return true;
+                    AppLog.Print("亮度", $"[内置屏] {current} -> {after ?? minLevel}");
+                    return new DisplayDimOutcome(
+                        DisplayLabel,
+                        ChannelName,
+                        after != null ? DisplayDimStatus.Succeeded : DisplayDimStatus.SucceededUnverified,
+                        current,
+                        minLevel,
+                        after);
                 }
 
                 AppLog.Print("亮度", "[内置屏] 调暗失败：WmiSetBrightness 未生效");
+                var failStatus = invoked && after != null && after.Value >= current
+                    ? DisplayDimStatus.IgnoredByMonitor
+                    : DisplayDimStatus.WriteFailed;
+                string failDetail = failStatus == DisplayDimStatus.IgnoredByMonitor
+                    ? $"WmiSetBrightness 返回后回读仍为 {after}（原 {current}）"
+                    : "WmiSetBrightness 未能修改亮度";
+                return new DisplayDimOutcome(
+                    DisplayLabel, ChannelName, failStatus, current, minLevel, after, failDetail);
             }
             catch (Exception ex)
             {
                 AppLog.Print("亮度", $"[内置屏] 调暗失败：{FormatError(ex)}");
+                return new DisplayDimOutcome(
+                    DisplayLabel, ChannelName, DisplayDimStatus.WriteFailed, current, minLevel, null, FormatError(ex));
             }
-            return false;
         }
 
         public void LoadSaved(byte value)
@@ -85,14 +131,28 @@ namespace Working
 
         public void Restore()
         {
-            if (_saved == null) return;
+            RestoreWithDetails();
+        }
+
+        internal (bool Restored, uint? Readback) RestoreWithDetails()
+        {
+            if (_saved == null) return (true, null);
 
             bool restored = false;
+            byte? after = null;
             try
             {
                 var scope = TryConnect(logFailure: true);
                 if (scope != null
-                    && SetBrightness(scope, _saved.Value, "恢复", isDimming: false, minLevel: 0, currentForLog: null))
+                    && SetBrightness(
+                        scope,
+                        _saved.Value,
+                        "恢复",
+                        isDimming: false,
+                        minLevel: 0,
+                        currentForLog: null,
+                        out _,
+                        out after))
                 {
                     AppLog.Print("亮度", $"[内置屏] 恢复为 {_saved}");
                     restored = true;
@@ -107,7 +167,7 @@ namespace Working
             {
                 _saved = null;
                 _consecutiveRestoreFailures = 0;
-                return;
+                return (true, after);
             }
 
             _consecutiveRestoreFailures++;
@@ -116,10 +176,11 @@ namespace Working
                 AppLog.Print("亮度", $"[内置屏] 连续恢复失败 {_consecutiveRestoreFailures} 次，放弃残留状态");
                 _saved = null;
                 _consecutiveRestoreFailures = 0;
-                return;
+                return (false, after);
             }
 
             AppLog.Print("亮度", $"[内置屏] 本次恢复未成功（{_consecutiveRestoreFailures}/{MaxRestoreRetries}），将在后续重试");
+            return (false, after);
         }
 
         private static void LogProbe(ManagementScope scope)
@@ -204,8 +265,13 @@ namespace Working
             string action,
             bool isDimming,
             byte minLevel,
-            byte? currentForLog)
+            byte? currentForLog,
+            out bool invoked,
+            out byte? after)
         {
+            invoked = false;
+            after = null;
+
             if (AppLog.Enabled)
             {
                 if (currentForLog != null)
@@ -223,7 +289,6 @@ namespace Working
             using ManagementObjectCollection results = searcher.Get();
 
             int index = 0;
-            bool invoked = false;
             foreach (ManagementBaseObject item in results)
             {
                 using (item)
@@ -264,7 +329,7 @@ namespace Working
                 return false;
             }
 
-            if (VerifyAfterSet(scope, level, isDimming, minLevel, out byte? after))
+            if (VerifyAfterSet(scope, level, isDimming, minLevel, out after))
                 return true;
 
             // 部分笔记本驱动存在短暂渐变或异步刷新延迟，等待后复读一次
