@@ -193,7 +193,7 @@ namespace Working
             {
                 RestoreFromTargets(
                     monitors,
-                    (handle, target) => TryRestoreWithVerify(handle, target, out _),
+                    (key, handle, target) => TryRestoreWithVerify(handle, target, out _),
                     IsDimmedDdcCandidate);
             });
         }
@@ -203,30 +203,17 @@ namespace Working
             var results = new Dictionary<string, (bool Restored, uint? Readback)>();
             if (!IsDimmed) return results;
 
-            var readbacks = new Dictionary<IntPtr, uint?>();
-            var snapshotKeys = new HashSet<string>(_saved.Keys);
-
             WithPhysicalMonitors(monitors =>
             {
                 RestoreFromTargets(
                     monitors,
-                    (handle, target) =>
+                    (savedKey, handle, target) =>
                     {
                         bool ok = TryRestoreWithVerify(handle, target, out uint? rb);
-                        readbacks[handle] = rb;
+                        results[savedKey] = (ok, rb);
                         return ok;
                     },
                     IsDimmedDdcCandidate);
-
-                foreach (var (key, handle) in monitors)
-                {
-                    if (!snapshotKeys.Contains(key))
-                        continue;
-
-                    bool cleared = !_saved.ContainsKey(key);
-                    readbacks.TryGetValue(handle, out uint? rb);
-                    results[key] = (cleared, rb);
-                }
             });
 
             return results;
@@ -234,7 +221,7 @@ namespace Working
 
         internal void RestoreFromTargets<THandle>(
             IReadOnlyList<(string Key, THandle Handle)> monitors,
-            Func<THandle, uint, bool> tryRestore,
+            Func<string, THandle, uint, bool> tryRestore,
             Func<THandle, bool> isDimmedDdcCandidate)
         {
             if (!IsDimmed) return;
@@ -248,7 +235,7 @@ namespace Working
             {
                 if (pending.TryGetValue(key, out uint saved))
                 {
-                    if (tryRestore(handle, saved))
+                    if (tryRestore(key, handle, saved))
                     {
                         AppLog.Print("亮度", $"[{key}] 恢复为 {saved}");
                         pending.Remove(key);
@@ -268,12 +255,15 @@ namespace Working
             // 阶段 2：仅用尚未恢复的 pending 值对未匹配且仍暗的支持 DDC 显示器兜底，并移出 pending
             if (pending.Count > 0 && unmatchedCandidates.Count > 0)
             {
-                var fallbackQueue = new Queue<KeyValuePair<string, uint>>(pending);
+                // 精确匹配但回读失败的原亮度只能留给该屏重试。
+                var matched = monitors.Select(m => m.Key).ToHashSet();
+                var fallbackQueue = new Queue<KeyValuePair<string, uint>>(
+                    pending.Where(entry => !matched.Contains(entry.Key)));
                 foreach (var (key, handle) in unmatchedCandidates)
                 {
                     if (fallbackQueue.Count == 0) break;
                     var entry = fallbackQueue.Dequeue();
-                    if (tryRestore(handle, entry.Value))
+                    if (tryRestore(entry.Key, handle, entry.Value))
                     {
                         AppLog.Print("亮度", $"[{key}] 使用兜底亮度恢复为 {entry.Value}（原 [{entry.Key}]）");
                         pending.Remove(entry.Key);
@@ -335,26 +325,26 @@ namespace Working
             if (!SetMonitorBrightness(handle, target))
                 return false;
 
-            uint min = 0, cur = 0, max = 0;
-            if (!GetMonitorBrightness(handle, ref min, ref cur, ref max))
-            {
-                // 无法回读时保守认为成功（部分显示器回读不稳定）
-                return true;
-            }
-
-            readback = cur;
-            if (target <= min)
-                return cur <= min;
-
-            if (cur >= target - 1)
+            if (IsRestored(handle, target, out readback))
                 return true;
 
             Thread.Sleep(RestoreVerifyDelayMs);
+            return IsRestored(handle, target, out readback);
+        }
+
+        private static bool IsRestored(IntPtr handle, uint target, out uint? readback)
+        {
+            uint min = 0, cur = 0, max = 0;
             if (!GetMonitorBrightness(handle, ref min, ref cur, ref max))
-                return true;
+            {
+                readback = null;
+                AppLog.Print("亮度", $"恢复回读失败（目标 {target}，Win32Err=0x{Marshal.GetLastWin32Error():X8}）");
+                return false;
+            }
 
             readback = cur;
-            return cur >= target - 1;
+            // 允许一个亮度步进的误差，但目标为最低档 + 1 时不能把最低档判为已恢复。
+            return target <= min ? cur <= min : cur > min && cur >= target - 1;
         }
 
         private static void WithPhysicalMonitors(Action<List<(string Key, IntPtr Handle)>> action)

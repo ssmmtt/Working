@@ -308,6 +308,7 @@ namespace Working
 
                     if (_enabled)
                     {
+                        _pendingLocalRestore = _brightness.IsDimmed;
                         UpdatePowerState(_inWorkHours?.Invoke() == true);
                         SetPollInterval();
                     }
@@ -539,6 +540,8 @@ namespace Working
                 _lastActivity = DateTime.UtcNow;
                 _nextDimRetryUtc = DateTime.MinValue;
                 _brightness.Restore();
+                _pendingLocalRestore = _brightness.IsDimmed;
+                SetPollInterval();
                 AppLog.Print("用户活动", "异步调暗期间检测到用户输入，立即恢复亮度");
                 NotifyStatusChanged(force: true);
                 return;
