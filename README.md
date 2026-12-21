@@ -93,4 +93,4 @@
 ./build.ps1
 ```
 
-输出 `bin/Working/Working_x86.exe`、`Working_x64.exe` 与 `SHA256SUMS.txt`，绿色免安装，体积约几百 KB。可通过 `./build.ps1 -Version 3.0.0` 指定构建版本号。
+输出 `bin/Working/Working_x86.exe`、`Working_x64.exe` 与 `SHA256SUMS.txt`，绿色免安装，体积约几百 KB。可通过 `./build.ps1 -Version 3.1.0` 指定构建版本号。
