@@ -2,7 +2,8 @@
 
 居家办公摸鱼神器：防止电脑休眠，保持企业微信、QQ 等 IM 在线，空闲时自动调暗显示器省电。
 
-![image](https://github.com/ssmmtt/Working/assets/16244320/c101bea7-f651-4139-9d3c-9d2c2ad567c9)
+<img width="716" height="570" alt="image" src="https://github.com/user-attachments/assets/fe2efa6c-89af-4b0a-9971-eec1ed35650b" />
+
 
 ## 功能
 
