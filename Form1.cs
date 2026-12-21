@@ -511,7 +511,7 @@ namespace Working
                     return;
                 }
 
-                MessageBoxIcon icon = (report.HasFailure || report.NoSupportedDisplay)
+                MessageBoxIcon icon = (report.HasFailure || report.HasRestoreFailure || report.NoSupportedDisplay)
                     ? MessageBoxIcon.Warning
                     : MessageBoxIcon.Information;
 

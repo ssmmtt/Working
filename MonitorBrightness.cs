@@ -72,6 +72,7 @@ namespace Working
 
             if (attempt.AnyDimmed)
             {
+                bool retryDdc;
                 try
                 {
                     await Task.Delay(DimTestHoldMs, cancellationToken).ConfigureAwait(false);
@@ -86,6 +87,19 @@ namespace Working
                     {
                         wmiRestore = _wmi.RestoreWithDetails();
                         ddcRestore = _ddc.RestoreWithDetails();
+                        retryDdc = _ddc.IsDimmed;
+                        PersistLocked();
+                    }
+                }
+
+                // 暂停 Working 时没有空闲轮询，测试本身也要给暂时不可达的屏幕一次重试机会。
+                if (retryDdc && !cancellationToken.IsCancellationRequested)
+                {
+                    await Task.Delay(1000).ConfigureAwait(false);
+                    lock (_sync)
+                    {
+                        foreach (var result in _ddc.RestoreWithDetails())
+                            ddcRestore[result.Key] = result.Value;
                         PersistLocked();
                     }
                 }
@@ -104,10 +118,9 @@ namespace Working
                         restored = wmiRestore.Restored;
                         restoredReadback = wmiRestore.Readback;
                     }
-                    else if (ddcRestore.TryGetValue(o.DisplayName, out var dr))
+                    else
                     {
-                        restored = dr.Restored;
-                        restoredReadback = dr.Readback;
+                        (restored, restoredReadback) = ddcRestore.GetValueOrDefault(o.DisplayName);
                     }
                 }
 

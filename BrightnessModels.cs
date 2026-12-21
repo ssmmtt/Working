@@ -77,6 +77,8 @@ namespace Working
         bool NoSupportedDisplay,
         IReadOnlyList<DimTestDisplayResult> Items)
     {
+        public bool HasRestoreFailure => Items.Any(item => !item.Restored);
+
         public static string TroubleshootingGuide =>
             "常见排查方向：\n"
             + "1. 外接显示器按实体按键打开 OSD 菜单，检查「亮度」选项是否为灰色不可调：\n"
@@ -92,6 +94,7 @@ namespace Working
             {
                 if (NoSupportedDisplay) return "未检测到支持自动调暗的显示器";
                 if (AllAlreadyMinimum) return "当前屏幕已处于最低亮度";
+                if (HasRestoreFailure) return "未能确认所有屏幕恢复原亮度";
                 if (AnySucceeded && !HasFailure) return "测试通过：屏幕可正常调暗与恢复";
                 if (AnySucceeded && HasFailure) return "部分屏幕测试通过，部分屏幕未生效";
                 return "测试失败：屏幕调暗未生效";
@@ -113,6 +116,11 @@ namespace Working
             {
                 sb.AppendLine("所有受支持显示器当前均已处于硬件最低亮度，无法继续向下调暗。");
                 sb.AppendLine("请先适当调高屏幕亮度后，再重新点击「测试调暗」。");
+                sb.AppendLine();
+            }
+            else if (HasRestoreFailure)
+            {
+                sb.AppendLine("以下屏幕中有亮度恢复未确认的情况，请核对逐屏结果。");
                 sb.AppendLine();
             }
             else if (AnySucceeded && !HasFailure)
@@ -145,7 +153,7 @@ namespace Working
 
                     case DisplayDimStatus.SucceededUnverified:
                         sb.Append($"已下发调暗（{item.OriginalBrightness} -> {item.TargetBrightness}，设备不支持回读确认），");
-                        sb.AppendLine(item.Restored ? "已下发恢复指令" : "恢复指令返回失败");
+                        sb.AppendLine(item.Restored ? "已下发恢复指令" : $"未确认恢复（目标 {item.OriginalBrightness}）");
                         break;
 
                     case DisplayDimStatus.AlreadyMinimum:
